@@ -1,6 +1,221 @@
-# Memos 三种记忆类型详细对比分析
+# Memos 记忆存储和提取机制完整分析
 
-## 一、概述
+## 目录
+
+1. [整体架构](#一整体架构)
+2. [记忆存储流程](#二记忆存储流程)
+3. [记忆提取流程](#三记忆提取流程)
+4. [三种记忆类型详细对比](#四三种记忆类型详细对比)
+5. [数据存储层](#五数据存储层)
+6. [关键特性](#六关键特性)
+7. [性能优化](#七性能优化)
+8. [总结](#八总结)
+
+---
+
+## 一、整体架构
+
+Memos (Memory Operating System) 是一个记忆管理系统，采用分层架构：
+
+```
+MOSProduct/MOSCore (核心层)
+    ↓
+GeneralMemCube (记忆立方体层)
+    ↓
+BaseTextMemory (记忆类型层)
+    ↓
+MemoryManager/Searcher (存储/检索层)
+    ↓
+GraphStore (图数据库层)
+```
+
+---
+
+## 二、记忆存储流程
+
+### 2.1 存储入口
+
+**主要入口：`MOSCore.add()` 方法** (`src/memos/mem_os/core.py:682-923`)
+
+存储流程包括以下步骤：
+
+1. **输入处理**：
+   - 支持三种输入方式：
+     - `messages`: 对话消息列表
+     - `memory_content`: 直接的内存内容字符串
+     - `doc_path`: 文档路径
+
+2. **记忆提取** (`mem_reader.get_memory()`):
+   - 使用 `MemReader` 从原始输入中提取结构化记忆
+   - 对于对话消息，调用 LLM 进行记忆提取
+   - 对于文档，进行解析和分块处理
+   - 返回 `TextualMemoryItem` 列表
+
+3. **记忆分类**：
+   - 根据记忆类型分为：
+     - **TextualMemory**: 文本记忆（主要类型）
+     - **PreferenceMemory**: 偏好记忆
+   - 每种类型可以并行处理
+
+### 2.2 记忆存储到图数据库
+
+**核心类：`MemoryManager.add()`** (`src/memos/memories/textual/tree_text_memory/organize/manager.py:87-116`)
+
+#### 存储策略：
+
+1. **三层记忆架构**：
+   ```
+   WorkingMemory (工作记忆)
+       ↓
+   LongTermMemory (长期记忆)
+       ↓
+   UserMemory (用户记忆)
+   ```
+
+2. **并行存储** (`_process_memory()`):
+   - 每个记忆项都会：
+     - **首先**创建 `WorkingMemory` 节点（临时工作记忆）
+     - **然后**根据记忆类型创建对应的长期记忆节点：
+       - `LongTermMemory`: 长期知识
+       - `UserMemory`: 用户特定信息
+
+3. **图数据库操作** (`_add_memory_to_db()`):
+   ```python
+   # 创建节点
+   self.graph_store.add_node(
+       node_id,           # UUID
+       memory.memory,      # 记忆内容
+       metadata,          # 元数据（包含记忆类型、用户ID等）
+       user_name          # 用户名
+   )
+   ```
+
+4. **元数据结构** (`TextualMemoryMetadata`):
+   - `memory_type`: 记忆类型（WorkingMemory/LongTermMemory/UserMemory）
+   - `user_id`: 用户ID
+   - `session_id`: 会话ID
+   - `embedding`: 向量嵌入
+   - `relativity`: 相关性分数
+   - `tags`: 标签
+   - `background`: 背景信息
+   - `sources`: 来源
+
+5. **记忆重组** (`GraphStructureReorganizer`):
+   - 异步重组图结构
+   - 建立节点之间的关系（边）
+   - 优化记忆组织结构
+
+### 2.3 容量管理
+
+**自动清理机制** (`_cleanup_memories_if_needed()`):
+
+- 默认容量限制：
+  - `WorkingMemory`: 20 条
+  - `LongTermMemory`: 1500 条
+  - `UserMemory`: 480 条
+
+- FIFO (先进先出) 策略：
+  - 当记忆数量达到阈值（80%）时，自动删除最旧的记忆
+  - 保留最新的 N 条记忆
+
+---
+
+## 三、记忆提取流程
+
+### 3.1 检索入口
+
+**主要入口：`MOSCore.search()` 方法** (`src/memos/mem_os/core.py:544-680`)
+
+### 3.2 检索流程
+
+**核心类：`Searcher.search()`** (`src/memos/memories/textual/tree_text_memory/retrieve/searcher.py:109-169`)
+
+检索采用多阶段管道：
+
+```
+用户查询
+    ↓
+TaskGoalParser (任务目标解析)
+    ↓
+GraphMemoryRetriever (图记忆检索)
+    ↓
+MemoryReranker (记忆重排序)
+    ↓
+MemoryReasoner (记忆推理)
+    ↓
+最终结果
+```
+
+#### 详细步骤：
+
+1. **任务解析** (`_parse_task()`):
+   - 使用 LLM 解析用户查询意图
+   - 生成查询嵌入向量 (`query_embedding`)
+   - 提取任务目标和关键信息
+   - 可选：补充上下文信息
+
+2. **多路径检索** (`_retrieve_paths()`):
+   并行执行三个检索路径：
+
+   **路径 A：工作记忆检索** (`_retrieve_from_working_memory`)
+   - 从 `WorkingMemory` 中检索最近的相关记忆
+   - 使用向量相似度搜索
+
+   **路径 B：长期记忆检索** (`_retrieve_from_long_term_and_user`)
+   - 从 `LongTermMemory` 和 `UserMemory` 中检索
+   - 使用图遍历算法
+   - 支持 BM25 文本检索（可选）
+
+   **路径 C：互联网检索** (`_retrieve_from_internet`)
+   - 可选的外部知识检索
+   - 补充图数据库中没有的信息
+
+3. **记忆重排序** (`MemoryReranker`):
+   - 基于多个维度计算相关性分数：
+     - 向量相似度
+     - 记忆类型权重
+     - 使用频率
+     - 时间衰减
+   - 排序并选择 top_k 结果
+
+4. **记忆推理** (`MemoryReasoner`):
+   - 使用 LLM 对检索到的记忆进行推理
+   - 生成更准确的答案
+   - 可选：使用 CoT (Chain of Thought) 推理
+
+5. **结果后处理** (`post_retrieve()`):
+   - 去重 (`_deduplicate_results`)
+   - 排序和截断 (`_sort_and_trim`)
+   - 更新使用历史 (`_update_usage_history`)
+
+### 3.3 检索模式
+
+支持两种检索模式：
+
+- **fast 模式**：
+  - 快速检索，牺牲部分精度
+  - 使用简化的 CoT 提示
+  - 适合实时对话场景
+
+- **fine 模式**：
+  - 精细检索，更高精度
+  - 使用完整的 CoT 提示
+  - 调用大模型进行深度推理
+  - 适合需要高准确性的场景
+
+### 3.4 检索策略
+
+**搜索策略配置** (`search_strategy`):
+
+- `bm25`: 启用 BM25 文本检索
+- `cot`: 启用 Chain of Thought 推理
+- `fast_graph`: 使用快速图遍历
+
+---
+
+## 四、三种记忆类型详细对比
+
+### 4.1 概述
 
 Memos 系统将记忆分为三种主要类型，每种类型有不同的用途、存储方式和检索策略：
 
@@ -10,13 +225,13 @@ Memos 系统将记忆分为三种主要类型，每种类型有不同的用途�
 
 ---
 
-## 二、WorkingMemory（工作记忆）
+### 4.2 WorkingMemory（工作记忆）
 
-### 2.1 定义与用途
+#### 4.2.1 定义与用途
 
 **WorkingMemory** 是**临时工作缓存**，类似于人类的工作记忆，用于快速访问最近的相关信息。
 
-### 2.2 核心特征
+#### 4.2.2 核心特征
 
 | 特征 | 说明 |
 |------|------|
@@ -27,7 +242,7 @@ Memos 系统将记忆分为三种主要类型，每种类型有不同的用途�
 | **检索方式** | 直接获取所有条目，无需复杂检索 |
 | **更新频率** | 每次添加记忆时都会更新 |
 
-### 2.3 存储机制
+#### 4.2.3 存储机制
 
 **代码位置**：`src/memos/memories/textual/tree_text_memory/organize/manager.py:164-207`
 
@@ -65,7 +280,7 @@ def _process_memory(self, memory: TextualMemoryItem, user_name: str | None = Non
 - WorkingMemory 和长期记忆节点通过 `working_binding` 关联
 - 在异步模式下，可以清理临时 WorkingMemory 节点
 
-### 2.4 检索机制
+#### 4.2.4 检索机制
 
 **代码位置**：`src/memos/memories/textual/tree_text_memory/retrieve/searcher.py:321-353`
 
@@ -89,13 +304,13 @@ def _retrieve_from_working_memory(self, ...):
 - **按时间排序**：返回最新的 N 条记忆
 - **无过滤**：不进行复杂的相似度计算
 
-### 2.5 使用场景
+#### 4.2.5 使用场景
 
 1. **最近对话上下文**：存储最近几轮对话的内容
 2. **临时工作状态**：当前会话的临时信息
 3. **快速响应**：需要快速访问最近信息时优先检索
 
-### 2.6 清理机制
+#### 4.2.6 清理机制
 
 **代码位置**：`src/memos/memories/textual/tree_text_memory/organize/manager.py:349-369`
 
@@ -119,9 +334,9 @@ def _cleanup_memories_if_needed(self, user_name: str | None = None):
 
 ---
 
-## 三、LongTermMemory（长期记忆）
+### 4.3 LongTermMemory（长期记忆）
 
-### 3.1 定义与用途
+#### 4.3.1 定义与用途
 
 **LongTermMemory** 存储**持久化的事实知识**，包括：
 - 客观事实信息
@@ -129,7 +344,7 @@ def _cleanup_memories_if_needed(self, user_name: str | None = None):
 - 知识要点
 - 用户认可或回应过的信息
 
-### 3.2 核心特征
+#### 4.3.2 核心特征
 
 | 特征 | 说明 |
 |------|------|
@@ -140,11 +355,11 @@ def _cleanup_memories_if_needed(self, user_name: str | None = None):
 | **检索方式** | 多路径检索：图遍历 + 向量搜索 + BM25 |
 | **重组机制** | 支持异步图结构重组，建立节点关系 |
 
-### 3.3 分类逻辑
+#### 4.3.3 分类逻辑
 
 **代码位置**：`src/memos/mem_reader/simple_struct.py:273-327`
 
-#### Fast 模式分类：
+##### Fast 模式分类：
 
 ```python
 def _build_fast_node(w):
@@ -163,7 +378,7 @@ def _build_fast_node(w):
     )
 ```
 
-#### Fine 模式分类（使用 LLM）：
+##### Fine 模式分类（使用 LLM）：
 
 **提示词模板**：`src/memos/templates/mem_reader_prompts.py`
 
@@ -195,7 +410,7 @@ LongTermMemory 应该包含：
 - **第三方观点**：需要明确标注来源（如 [Assistant-Jerry's suggestion]）
 - **不包含**：用户的主观偏好、情感、个人观点
 
-### 3.4 存储机制
+#### 4.3.4 存储机制
 
 **代码位置**：`src/memos/memories/textual/tree_text_memory/organize/manager.py:230-263`
 
@@ -231,7 +446,7 @@ def _add_to_graph_memory(self, memory: TextualMemoryItem, memory_type: str, ...)
 - 支持节点之间的关系（边）
 - 异步重组图结构，优化检索效率
 
-### 3.5 检索机制
+#### 4.3.5 检索机制
 
 **代码位置**：`src/memos/memories/textual/tree_text_memory/retrieve/searcher.py:356-426`
 
@@ -283,7 +498,7 @@ def _retrieve_from_long_term_and_user(self, ...):
 3. **BM25 检索**：基于关键词的文本检索
 4. **重排序**：使用 Reranker 对结果进行重新排序
 
-### 3.6 使用场景
+#### 4.3.6 使用场景
 
 1. **事实查询**："用户昨天做了什么？"
 2. **事件记录**："项目会议的时间和内容"
@@ -292,9 +507,9 @@ def _retrieve_from_long_term_and_user(self, ...):
 
 ---
 
-## 四、UserMemory（用户记忆）
+### 4.4 UserMemory（用户记忆）
 
-### 4.1 定义与用途
+#### 4.4.1 定义与用途
 
 **UserMemory** 存储**用户画像和偏好信息**，包括：
 - 用户的喜好、厌恶
@@ -302,7 +517,7 @@ def _retrieve_from_long_term_and_user(self, ...):
 - 用户的个人观点和态度
 - 用户的习惯和偏好
 
-### 4.2 核心特征
+#### 4.4.2 核心特征
 
 | 特征 | 说明 |
 |------|------|
@@ -313,7 +528,7 @@ def _retrieve_from_long_term_and_user(self, ...):
 | **检索方式** | 多路径检索：图遍历 + 向量搜索 + BM25 |
 | **重组机制** | 支持异步图结构重组 |
 
-### 4.3 分类逻辑
+#### 4.4.3 分类逻辑
 
 **提示词模板**：`src/memos/templates/mem_reader_strategy_prompts.py`
 
@@ -344,11 +559,11 @@ UserMemory 应该包含：
 - **用户习惯**：行为模式和习惯
 - **不包含**：客观事实（这些应该放在 LongTermMemory）
 
-### 4.4 存储机制
+#### 4.4.4 存储机制
 
 与 LongTermMemory 相同，都使用图数据库存储，支持复杂关系。
 
-### 4.5 检索机制
+#### 4.4.5 检索机制
 
 **代码位置**：`src/memos/memories/textual/tree_text_memory/retrieve/searcher.py:399-413`
 
@@ -373,14 +588,14 @@ if memory_type in ["All", "UserMemory"]:
 - 但在检索时会区分记忆类型
 - 可以单独检索 UserMemory，也可以与 LongTermMemory 一起检索
 
-### 4.6 使用场景
+#### 4.4.6 使用场景
 
 1. **个性化推荐**："用户喜欢什么类型的电影？"
 2. **偏好查询**："用户的饮食习惯是什么？"
 3. **目标追踪**："用户最近的目标是什么？"
 4. **个性化响应**：根据用户偏好生成个性化回复
 
-### 4.7 与 LongTermMemory 的区别
+#### 4.4.7 与 LongTermMemory 的区别
 
 **关键区别**：
 
@@ -404,9 +619,9 @@ if memory_type in ["All", "UserMemory"]:
 
 ---
 
-## 五、三种记忆的对比总结
+### 4.5 三种记忆的对比总结
 
-### 5.1 对比表格
+#### 4.5.1 对比表格
 
 | 维度 | WorkingMemory | LongTermMemory | UserMemory |
 |------|---------------|----------------|------------|
@@ -421,7 +636,7 @@ if memory_type in ["All", "UserMemory"]:
 | **清理策略** | FIFO（达到容量时） | 达到阈值时清理 | 达到阈值时清理 |
 | **使用场景** | 最近上下文 | 事实查询 | 个性化推荐 |
 
-### 5.2 存储流程对比
+#### 4.5.2 存储流程对比
 
 ```
 输入记忆
@@ -442,7 +657,7 @@ if memory_type in ["All", "UserMemory"]:
         异步重组图结构
 ```
 
-### 5.3 检索流程对比
+#### 4.5.3 检索流程对比
 
 ```
 用户查询
@@ -465,7 +680,7 @@ if memory_type in ["All", "UserMemory"]:
 返回 top_k 结果
 ```
 
-### 5.4 实际应用示例
+#### 4.5.4 实际应用示例
 
 **场景：用户说"我喜欢喝咖啡，昨天下午 3 点我在星巴克买了一杯拿铁"**
 
@@ -495,11 +710,9 @@ if memory_type in ["All", "UserMemory"]:
   - LongTermMemory：**优先返回**（事实记录）
   - UserMemory：不相关
 
----
+#### 4.5.5 代码实现细节
 
-## 六、代码实现细节
-
-### 6.1 记忆类型判断
+**记忆类型判断**：
 
 **Fast 模式**（`simple_struct.py:281-288`）：
 ```python
@@ -514,7 +727,7 @@ def _build_fast_node(w):
 - LLM 根据内容判断是事实信息还是用户偏好
 - 更准确但更慢
 
-### 6.2 检索优先级
+**检索优先级**：
 
 **代码位置**：`src/memos/mem_os/product.py:818-851`
 
@@ -541,11 +754,9 @@ def _filter_memories_by_threshold(self, memories, threshold=0.30, min_num=3):
         filtered += filtered_person[per_memory_count:min_num]
 ```
 
----
+#### 4.5.6 最佳实践建议
 
-## 七、最佳实践建议
-
-### 7.1 记忆分类建议
+**记忆分类建议**：
 
 1. **LongTermMemory**：
    - ✅ 事件、时间、地点、人物
@@ -563,7 +774,7 @@ def _filter_memories_by_threshold(self, memories, threshold=0.30, min_num=3):
    - ✅ 自动创建，无需手动分类
    - ✅ 用于快速访问最近信息
 
-### 7.2 检索策略建议
+**检索策略建议**：
 
 1. **快速响应场景**：
    - 优先检索 WorkingMemory
@@ -579,7 +790,101 @@ def _filter_memories_by_threshold(self, memories, threshold=0.30, min_num=3):
 
 ---
 
+## 五、数据存储层
+
+### 5.1 图数据库
+
+**支持的图数据库**：
+- Neo4j (社区版/企业版)
+- NebulaGraph
+- PolarDB
+
+**存储结构**：
+- **节点 (Node)**：
+  - ID: UUID
+  - Memory: 记忆内容文本
+  - Metadata: 元数据（JSON）
+
+- **边 (Edge)**：
+  - 类型：关系类型（如 RELATED_TO, MERGED_TO）
+  - 方向：有向边
+  - 权重：关系强度
+
+### 5.2 向量存储
+
+- 使用嵌入模型生成记忆的向量表示
+- 支持向量相似度搜索
+- 向量存储在节点的 metadata 中
+
+---
+
+## 六、关键特性
+
+### 6.1 多用户支持
+
+- 每个用户有独立的记忆空间
+- 支持用户权限管理
+- 支持记忆共享
+
+### 6.2 异步处理
+
+- 支持同步和异步两种模式
+- 异步模式使用消息队列 (`mem_scheduler`)
+- 后台重组图结构
+
+### 6.3 记忆类型
+
+1. **TextualMemory**: 文本记忆
+   - WorkingMemory: 工作记忆
+   - LongTermMemory: 长期记忆
+   - UserMemory: 用户记忆
+   - OuterMemory: 外部记忆（来自互联网）
+
+2. **PreferenceMemory**: 偏好记忆
+   - 用户偏好和习惯
+
+3. **ActivationMemory**: 激活记忆
+   - KV Cache 缓存
+
+4. **ParametricMemory**: 参数记忆
+   - 模型参数调整
+
+---
+
+## 七、性能优化
+
+1. **并行处理**：
+   - 使用线程池并行处理多个记忆
+   - 并行执行多个检索路径
+
+2. **缓存机制**：
+   - 工作记忆缓存最近使用的记忆
+   - 向量嵌入缓存
+
+3. **批量操作**：
+   - 批量添加记忆
+   - 批量检索
+
+4. **索引优化**：
+   - 图数据库索引
+   - 向量索引
+
+---
+
 ## 八、总结
+
+Memos 的记忆存储和提取机制具有以下特点：
+
+### 8.1 架构特点
+
+1. **分层架构**：清晰的层次结构，便于扩展和维护
+2. **多类型记忆**：支持多种记忆类型，满足不同场景需求
+3. **智能检索**：多路径检索 + 重排序 + 推理，提高检索准确性
+4. **自动管理**：自动容量管理和记忆重组
+5. **高性能**：并行处理和缓存机制
+6. **可扩展性**：支持多种图数据库和存储后端
+
+### 8.2 三种记忆类型的作用
 
 三种记忆类型构成了 Memos 的分层记忆架构：
 
@@ -588,3 +893,21 @@ def _filter_memories_by_threshold(self, memories, threshold=0.30, min_num=3):
 - **UserMemory**：个性化层，存储用户偏好
 
 这种设计既保证了检索速度（WorkingMemory），又保证了信息的持久化和结构化（LongTermMemory + UserMemory），同时支持个性化服务（UserMemory）。
+
+### 8.3 核心优势
+
+1. **速度与精度的平衡**：
+   - WorkingMemory 提供快速访问
+   - LongTermMemory/UserMemory 提供精确检索
+
+2. **事实与偏好的分离**：
+   - LongTermMemory 存储客观事实
+   - UserMemory 存储主观偏好
+   - 便于不同场景的精准检索
+
+3. **自动化的记忆管理**：
+   - 自动分类记忆类型
+   - 自动容量管理
+   - 自动图结构重组
+
+整个系统设计充分考虑了记忆的存储、检索、管理和优化，是一个完整的记忆管理系统。
